@@ -21,7 +21,7 @@ The BFF does not proxy `/api/v1/agent/*`. Agent pairing exchange, heartbeat,
 cart proposal/status, legacy sandbox completion, and checkout-event reads are
 calls from the agent runtime directly to FastAPI.
 
-The BFF allowlist includes the human payment-policy list/update routes. Policy authorization and evaluation remain in FastAPI.
+The BFF allowlist includes the human payment-rule-set list/create/update routes. Policy authorization and evaluation remain in FastAPI.
 
 ### Response shapes
 
@@ -193,14 +193,15 @@ exception, not production onboarding.
 
 One method may be assigned to multiple agents and one agent may have multiple methods. The backend verifies common ownership for both resources.
 
-## Per-agent payment policies
+## Reusable payment rule sets
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| `GET` | `/api/v1/payment-policies` | User | List one owner-scoped policy per owned agent, backfilling `always` for legacy agents |
-| `PATCH` | `/api/v1/agents/{agent_id}/payment-policy` | User | Replace the owned agent's review mode and optional threshold |
+| `GET` | `/api/v1/payment-rule-sets` | User | List owner-scoped rule sets and their assigned agent IDs |
+| `POST` | `/api/v1/payment-rule-sets` | User | Create a named rule set and assign owned agents |
+| `PATCH` | `/api/v1/payment-rule-sets/{rule_set_id}` | User | Update a rule set and replace its owned-agent assignments |
 
-Creating an agent also creates an `always` policy. Modes are:
+An agent with no assigned rule set uses the safe `always` behavior. Modes are:
 
 | `mode` | Requires human review when… |
 | --- | --- |
@@ -210,8 +211,10 @@ Creating an agent also creates an `always` policy. Modes are:
 | `subscriptions_or_above_amount` | The item is recurring or its total is strictly greater than the threshold. |
 | `never` | Never because of the policy alone. |
 
-The table applies only to unmanaged proposals. Managed checkout always requires
-the human approval endpoint regardless of policy mode.
+The table applies to managed and unmanaged proposals. A managed proposal that
+qualifies for automatic approval is queued only when a compatible active method
+is assigned and all managed-checkout safety checks pass; otherwise it remains
+proposed for human review.
 
 An amount equal to the threshold is eligible for automatic approval. Both `threshold_amount` and `threshold_currency` are required for the two amount modes and prohibited for the other modes. The amount is non-negative with at most two decimal places; currency is an uppercase three-letter code. If proposal currency differs from threshold currency, evaluation fails safe and requires review rather than converting money.
 

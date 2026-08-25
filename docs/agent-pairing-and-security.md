@@ -209,7 +209,7 @@ The pairing response should show the human the installation metadata and request
 - A pairing token works exactly once and fails after expiry or rotation.
 - A revoked or expired agent token cannot heartbeat, propose, or complete.
 - A disabled/unassigned payment method cannot be approved or used at completion.
-- Cross-user payment-policy reads/updates fail, and agent tokens cannot manage policies.
+- Cross-user payment-rule-set reads/updates fail, and agent tokens cannot manage rule sets.
 - New/missing policies require review; amount equality, strict-greater totals, recurrence modes, and currency mismatch are tested.
 - A policy-eligible proposal without an active assigned method remains proposed.
 - Only the originating agent can complete its approved cart item.

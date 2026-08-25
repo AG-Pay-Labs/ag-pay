@@ -91,8 +91,9 @@ CVC entry, and final approval remain human/operator steps.
 
 ## Product and security invariants
 
-- The platform is supervised autonomy in the prototype: an agent proposes and a
-  human approves or cancels.
+- The platform uses policy-scoped autonomy: the owner configures per-agent
+  approval rules, eligible purchases may be approved automatically, and all
+  other proposals wait for human approval or cancellation.
 - Describe managed checkout narrowly and truthfully: production requires an
   explicitly configured merchant adapter plus Stripe Issuing reference; the
   separate Stripe Payments fixture rail is development/test-only.

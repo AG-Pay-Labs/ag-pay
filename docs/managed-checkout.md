@@ -139,10 +139,13 @@ The implemented managed path is one-time purchase only. A proposal with
 worker cannot yet prove the merchant's renewal amount and interval. Recurring
 proposals can still use the legacy sandbox/external completion path.
 
-Managed checkout always starts as `proposed` and requires the owner to use the
-human approval endpoint, even if the agent's legacy review policy is `never` or
-would otherwise auto-approve the amount. A payment policy cannot create an
-executable checkout grant.
+Managed checkout follows the agent's payment policy. When the policy permits
+automatic approval, the backend selects a compatible active method assigned to
+the agent and creates the durable execution in the same transaction. If no
+compatible method is available or any queue safety check fails, the item stays
+`proposed` for human review. Policies therefore grant automatic execution only
+within their configured scope; adapter, origin, amount, assignment, card-state,
+and reconciliation checks still fail closed.
 
 ## State and retry contract
 

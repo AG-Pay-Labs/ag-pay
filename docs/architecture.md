@@ -160,7 +160,7 @@ Important constraints include:
 - at most one encrypted local credential per payment method, with an explicit
   owner foreign key;
 - composite primary key for each agent/card assignment;
-- one owner-scoped payment-policy record per agent, with threshold fields constrained to threshold modes;
+- reusable owner-scoped payment rule sets, with at most one set assigned to each agent and threshold fields constrained to threshold modes;
 - one credential and at most one purchase per cart item;
 - at most one managed checkout execution and one terminal checkout event per cart item;
 - an ordered status-transition history for every managed checkout execution;
@@ -345,12 +345,12 @@ provider-hosted onboarding flow is still required before production. The local
 direct exception instead checks the encrypted credential's explicit owner and
 payment-method IDs before decrypting in worker memory.
 
-### Configure an agent's review policy
+### Configure reusable review rules
 
-1. Agent creation persists an owner-scoped `always` policy; `GET /api/v1/payment-policies` backfills that default for legacy agents.
-2. The owner edits one agent on `/rules`; the BFF forwards `PATCH /api/v1/agents/{agent_id}/payment-policy` with the human token.
-3. FastAPI verifies ownership, row-locks the policy, and validates that threshold amount/currency are both present only for the two threshold modes.
-4. PostgreSQL commits the new mode, then the API publishes a best-effort `agent.payment_policy_updated` event.
+1. An unassigned agent uses the safe `always` behavior without requiring a row.
+2. The owner creates or edits a named rule set on `/rules` and selects any number of owned agents.
+3. FastAPI verifies ownership, row-locks the rule set and agents, moves selected agents from previous sets, and validates threshold fields.
+4. PostgreSQL commits the rule and assignments atomically, then the API publishes a best-effort rule-set event.
 
 The agent runtime cannot read or change this policy. Missing records, unusable threshold data, and threshold-currency mismatch are evaluated as requiring review.
 

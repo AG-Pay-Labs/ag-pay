@@ -2,7 +2,7 @@
 
 ## Implementation status
 
-The `0.1.0` prototype persists `User`, `Agent`, `AgentPaymentPolicy`,
+The `0.1.0` prototype persists `User`, `Agent`, `PaymentRuleSet`,
 `PaymentMethod`, `StoredCardCredential`, `AgentPaymentMethod`,
 `PurchaseCredential`, `CartItem`,
 `CheckoutExecution`, `CheckoutStatusTransition`, `CheckoutEvent`, `Purchase`,
@@ -22,8 +22,8 @@ durable audit log.
 erDiagram
     USER ||--o{ AGENT : owns
     USER ||--o{ PAYMENT_METHOD : owns
-    USER ||--o{ AGENT_PAYMENT_POLICY : owns
-    AGENT ||--o| AGENT_PAYMENT_POLICY : controls_review_with
+    USER ||--o{ PAYMENT_RULE_SET : owns
+    PAYMENT_RULE_SET ||--o{ AGENT : assigned_to
     AGENT ||--o{ AGENT_PAYMENT_METHOD : receives
     PAYMENT_METHOD ||--o{ AGENT_PAYMENT_METHOD : assigned_through
     USER ||--o{ STORED_CARD_CREDENTIAL : owns
@@ -49,12 +49,12 @@ The human tenant and authentication principal.
 | Field | Meaning |
 | --- | --- |
 | `id` | UUID primary key |
-| `username` | Unique normalized username, maximum 64 characters |
+| `email` | Unique normalized account email, maximum 254 characters |
 | `password_hash` | Memory-hard password hash; never plaintext |
 | `is_active` | Authentication/authorization gate |
 | `created_at`, `updated_at` | UTC timestamps |
 
-Platform identity is intentionally distinct from purchase credentials used at merchants. The prototype does not require a platform email.
+Platform identity is intentionally distinct from purchase credentials used at merchants.
 
 ### Agent
 
@@ -72,19 +72,23 @@ Stored status is `pending`, `active`, or `revoked`. Human responses add a connec
 
 Pairing-token and agent-token plaintext is never persisted. A token is disclosed once at creation/exchange.
 
-### AgentPaymentPolicy
+### PaymentRuleSet
 
-The owner-controlled, one-per-agent rule for deciding whether a new cart item waits for human review.
+An owner-controlled, reusable rule for deciding whether a new cart item waits
+for human review. Multiple rule sets may coexist, one set may serve many agents,
+and each agent may reference at most one set.
 
 | Field | Meaning |
 | --- | --- |
-| `id`, `owner_id`, `agent_id` | UUID identity plus tenant/agent attribution |
+| `id`, `owner_id`, `name` | UUID identity, tenant attribution, and owner-visible name |
 | `mode` | `always`, `subscriptions_only`, `above_amount`, `subscriptions_or_above_amount`, or `never` |
 | `threshold_amount` | Optional non-negative `NUMERIC(18,2)` used only by amount modes |
 | `threshold_currency` | Optional uppercase three-letter currency used only by amount modes |
 | `created_at`, `updated_at` | UTC timestamps |
 
-New agents receive `always`. The list endpoint creates the same default for a legacy agent without a record, while the evaluator also treats a missing policy as `always`. The unique `agent_id` enforces at most one record per agent. Database and request constraints require both threshold fields for the two amount modes and prohibit them for the other modes.
+An agent without an assigned rule set safely behaves as `always`. Database and
+request constraints require both threshold fields for the two amount modes and
+prohibit them for the other modes. Rule-set names are unique per owner.
 
 The evaluator compares the cart total `unit_price × quantity`, not unit price. “Above” is strict: a total equal to the threshold does not require review. A threshold-currency mismatch or unusable threshold fails safe to review. `never` means the control plane does not request human review; it is not an issuer authorization or an unbounded real-money permission.
 
@@ -167,9 +171,10 @@ The atomic cart, rationale, and human-decision unit.
 
 The total is derived as `unit_price × quantity`. `billing_period` is `monthly`,
 `yearly`, or absent. A human can select only an active payment method currently
-assigned to the originating agent. An unmanaged, policy-eligible item can start
-as `approved` only when the backend finds an active assigned method; otherwise
-it starts as `proposed`. A managed item always starts as `proposed`. OpenClaw
+assigned to the originating agent. Any policy-eligible item can start as
+`approved` only when the backend finds an active assigned method; otherwise it
+starts as `proposed`. A managed item also requires a compatible method and must
+pass queue safety checks. OpenClaw
 creates a managed item only when the purchase tool call explicitly supplies
 both `checkout_adapter` and `checkout_url`; neither the plugin nor playground
 adds those fields from configuration.
@@ -179,15 +184,15 @@ Current state machine:
 ```mermaid
 stateDiagram-v2
     [*] --> proposed: review required or no eligible card
-    [*] --> approved: unmanaged policy permits + active assigned card
-    [*] --> proposed: managed checkout always requires human approval
+    [*] --> approved: policy permits + eligible assigned card
+    [*] --> proposed: review required or managed queue checks fail
     proposed --> approved: human approves and selects card; managed item also queues job
     proposed --> cancelled: human cancels
     approved --> purchased: worker verifies managed checkout or agent records legacy success
 ```
 
-Rule-approved legacy items and manually approved items share the same persisted
-cart state. If both managed-checkout fields are present, only human approval
+Rule-approved and manually approved items share the same persisted cart state.
+If both managed-checkout fields are present, policy or human approval
 transactionally creates one execution; otherwise the item retains the legacy
 external-completion path and approval queues no payment. Checkout fields are
 part of the immutable proposal contract: there is no transition or update that
