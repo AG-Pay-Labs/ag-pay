@@ -36,6 +36,13 @@ Browserbase and deterministic Playwright automation without exposing card data
 to OpenClaw or an LLM. Other proposals retain the legacy external-completion
 flow. This narrow integration is not a universal or production-ready payment
 processor.
+AG Pay also includes a supervised x402 v2 path: an agent can request a guarded
+public-HTTPS paid resource using an allowlisted network and asset. Policy may
+select an assigned wallet, otherwise the owner does; the owner then uses
+MetaMask to sign the exact EVM authorization. The server submits that proof once
+and returns only a bounded paid result to the agent. Wallet connection proves
+address control; it never gives AG Pay custody or unattended signing power. See
+[x402 wallet payments](docs/x402-wallet-payments.md).
 For a complete visual sandbox run, the development-only `stripe-hosted` rail
 opens an exact, offer-specific Stripe test Checkout Session URL supplied with
 the proposal, drives Stripe's public test-card fixtures through Browserbase,
@@ -75,24 +82,30 @@ AG Pay is advancing through deliberately bounded payment rails:
    feature-gated experiment demonstrates encrypted PAN at rest, approval-time
    worker-memory CVC, observe-only form mapping, and deterministic injection
    against an explicit adapter. Merchant-page evidence is not issuer proof.
-3. **Hardened direct form injection — next.** Expand the current narrow
+3. **MetaMask + x402 — available as a supervised MVP.** Connect a verified EVM
+   address as a wallet payment method and authorize x402 v2 exact-EVM requests
+   on explicitly supported Base and Base Sepolia assets. Each payment remains
+   an interactive MetaMask signature.
+4. **Hardened direct form injection — next.** Expand the current narrow
    configured-merchant/Stripe Issuing worker into reviewed merchant adapters
    that inject provider-issued, short-lived payment credentials directly into
    allowlisted checkout forms. Credentials must remain outside the model and
    control plane, exist only briefly in trusted-worker memory, and never be
    retried automatically after a possible submission.
-4. **Network-backed payments — planned.** Build provider adapters for Visa and
+5. **Delegated wallet and network-backed payments — planned.** Add revocable,
+   narrowly bounded smart-account or session-key authority for unattended
+   wallet use, and build provider adapters for Visa and
    Mastercard agent-commerce capabilities, subject to product access,
    onboarding, certification, regional availability, and compliance review.
    The target is provider-hosted card enrollment, authenticated and bounded
    payment instructions, safe credential delivery, network controls, and
    durable outcome signals—not storing card details in AG Pay.
-5. **Broader payment ecosystem — later.** Add more issuers, wallets, payment
+6. **Broader payment ecosystem — later.** Add more issuers, wallets, payment
    service providers, merchant APIs, and agent ecosystems behind the same
    provider-neutral safety boundary.
 
-Only the first two research items and the explicitly documented narrow Stripe
-Issuing rail are implemented today. The remaining items describe direction,
+Only the first three items and the explicitly documented narrow Stripe Issuing
+rail are implemented today. The remaining items describe direction,
 not current merchant coverage, network approval, endorsement, or production
 availability.
 
@@ -236,7 +249,7 @@ The setup requires developers to:
 4. run `make direct-card-fixture-run`, expose only port `8101` through a trusted
    HTTPS tunnel, and point the adapter at that exact public origin;
 5. restart the API and keep `make checkout-worker` running before approval;
-6. enroll only a synthetic/test card in **Cards**, assign it to an agent, and
+6. enroll only a synthetic/test card in **Payment methods → Cards**, assign it to an agent, and
    supply CVC only in the one-time human approval dialog; and
 7. submit a fresh one-time managed proposal using the fixture's exact adapter,
    URL, title, quantity, amount, and currency.
@@ -329,7 +342,10 @@ AG Pay is exploring a control layer where:
   subscription history in one place; and
 - production payment credentials stay behind provider boundaries and are
   represented by safe references; the local research exception stores only
-  tenant-scoped encrypted PAN and never durable CVC.
+  tenant-scoped encrypted PAN and never durable CVC; and
+- a verified wallet address remains non-custodial, with every current x402
+  payment explicitly signed by its owner and its proof kept outside model
+  context.
 
 The current prototype deliberately starts with **supervised autonomy**. An agent
 proposes a purchase and a human approves or cancels it. Configurable rules can
@@ -339,7 +355,10 @@ the provider reference stays in AG Pay and expanded fields exist only in the
 trusted worker's memory. The local research rail may instead decrypt stored PAN
 and consume approval-time CVC in that worker after observe-only mapping, with
 deterministic injection and no issuer-outcome claim. Unsupported merchants and
-payment providers remain on the legacy external-result path. Broader live use
+payment providers remain on the legacy external-result path. The separate x402
+path performs a guarded discovery request and one paid HTTP request after an
+interactive MetaMask authorization; it does not make a connected wallet
+autonomous. Broader live use
 still requires merchant
 adapters, issuer controls, reconciliation, compliance review, and production
 security hardening.

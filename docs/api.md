@@ -116,13 +116,18 @@ The access token is returned once and must be stored by the agent runtime as a s
 
 ## Payment methods and billing details
 
-The prototype embeds a personal or business billing profile in each payment method rather than exposing a separate billing-profile resource.
+The prototype exposes a discriminated `card | wallet` payment-method union.
+Personal or business billing details belong only to cards; wallets contain safe
+verified public-address/network metadata.
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
 | `POST` | `/api/v1/payment-methods` | User | Attach provider-tokenized card metadata and billing details |
 | `POST` | `/api/v1/payment-methods/direct-card` | User | Development/test only: encrypt a PAN for the local direct-card research rail |
-| `GET` | `/api/v1/payment-methods` | User | List owned payment methods with safe card metadata |
+| `GET` | `/api/v1/payment-methods/wallet-config` | User | List supported wallet connectors and Base networks |
+| `POST` | `/api/v1/payment-methods/wallet/challenge` | User | Create a short-lived, one-use MetaMask ownership challenge |
+| `POST` | `/api/v1/payment-methods/wallet` | User | Verify the challenge signature and enroll the wallet address |
+| `GET` | `/api/v1/payment-methods` | User | List owned card and wallet methods as a discriminated union |
 | `DELETE` | `/api/v1/payment-methods/{payment_method_id}` | User | Disable the method and remove current agent assignments |
 
 The normal create route accepts an opaque `provider_payment_method_id`, never a
@@ -132,6 +137,13 @@ for legacy and development-only Stripe-hosted test flows, or
 `provider=stripe_issuing` with an `ic_...` reference for configured-merchant
 managed checkout. Common card fields are `display_name`,
 `provider`, `card_brand`, `card_last4`, `expiry_month`, and `expiry_year`.
+Every response has `kind`. A `kind=card` response contains the safe card and
+billing fields above. A `kind=wallet` response instead contains `provider`,
+checksummed `address`, CAIP-2 `network`, numeric `chain_id`, and `is_testnet`;
+it has no null-filled card fields.
+`wallet-config` also returns `x402_enabled` per network, allowing the UI to show
+Base mainnet support without enabling it implicitly; Base Sepolia is the first
+development option.
 
 The separate direct-card route is disabled by default and unavailable outside
 `development` or `test`. Its body contains `display_name`, `card_number`,
@@ -183,6 +195,23 @@ references remain presentation/test data. Provider-hosted onboarding is still
 required before production; local encrypted PAN storage is a research-only
 exception, not production onboarding.
 
+Wallet enrollment starts with:
+
+```json
+{
+  "provider": "metamask",
+  "address": "0x1111111111111111111111111111111111111111",
+  "network": "eip155:84532"
+}
+```
+
+The challenge response contains `challenge_id`, a human-readable `message`, and
+`expires_at`. MetaMask signs that message. The create call then sends
+`challenge_id`, the `0x`-prefixed signature, and `display_name`. FastAPI
+recovers the signer, verifies owner/address/network binding, consumes the
+challenge once, and returns `kind=wallet`. Neither endpoint accepts a private
+key, and the signature is not a reusable payment authorization.
+
 ## Agent/payment-method assignments
 
 | Method | Path | Auth | Purpose |
@@ -228,9 +257,7 @@ Example threshold update:
 }
 ```
 
-For `always`, `subscriptions_only`, or `never`, send both threshold fields as `null` or omit them. Policy updates affect proposals created after the update; they do not reclassify existing cart items. A policy affects only the `proposed` versus `approved` control-plane transition. It does not charge a card, create a provider authorization, or give the agent raw credentials. In particular, `never` is not an unlimited real issuer permission.
-Managed checkout ignores automatic-approval eligibility and always remains
-`proposed` for the human approval endpoint.
+For `always`, `subscriptions_only`, or `never`, send both threshold fields as `null` or omit them. Policy updates affect proposals created after the update; they do not reclassify existing cart items. A policy affects only the `proposed` versus `approved` control-plane transition. It does not charge a card, create a provider authorization, or give the agent raw credentials. In particular, `never` is not an unlimited real issuer permission. A policy-eligible managed request is queued only when the server can select an active assigned compatible payment method and all normal queue checks pass; otherwise it remains `proposed` for the human approval endpoint.
 
 ## Agent cart API
 
@@ -241,6 +268,8 @@ Managed checkout ignores automatic-approval eligibility and always remains
 | `GET` | `/api/v1/agent/cart-items/{cart_item_id}` | Agent | Read one owned proposal and sanitized execution state |
 | `GET` | `/api/v1/agent/checkout-events` | Agent | Read durable terminal checkout events after an integer cursor |
 | `POST` | `/api/v1/agent/cart-items/{cart_item_id}/purchase` | Agent | Record a legacy external/sandbox result only when no managed execution exists |
+| `POST` | `/api/v1/agent/x402-payment-requests` | Agent | Discover and propose one supported x402 v2 paid HTTPS resource |
+| `GET` | `/api/v1/agent/cart-items/{cart_item_id}/x402/result` | Agent | Read the bounded paid body after the originating request succeeds |
 
 The backend derives `agent_id` and owner from the agent token. A proposal includes the product facts, the agent's reason, recurrence, and the merchant account the human can later use:
 
@@ -293,11 +322,42 @@ the final click. A visible merchant result and order reference are not issuer
 authorization or settlement proof.
 
 On creation, FastAPI evaluates the owner-configured policy against total amount,
-currency, and recurrence for an unmanaged proposal. Such a proposal can return
-`approved` with a server-selected active assigned method when the rule permits.
-A proposal containing `checkout` always returns `proposed`, with no selected
-method or execution, regardless of policy. Only the human approval route can
-select a supported assigned method and queue it.
+currency, and recurrence. An eligible legacy proposal can return `approved`
+with a server-selected active assigned card. An eligible proposal containing
+`checkout` can also return `approved` with a queued execution when a compatible
+assigned card and every managed-checkout safety check are available; otherwise
+it remains `proposed` for human selection and approval.
+
+The x402 request body is intentionally narrower than a merchant cart proposal:
+
+```json
+{
+  "resource_url": "https://api.example.test/paid-report",
+  "reason": "Retrieve the report requested by the owner.",
+  "merchant": "Example API"
+}
+```
+
+FastAPI makes a guarded, unpaid `GET` and requires a valid x402 v2
+`PAYMENT-REQUIRED` envelope with an allowlisted `exact` EVM option. It freezes
+the resource URL and selected requirement, converts the configured stable-token
+amount into the cart's display amount, and creates no purchase credential. The
+ordinary payment policy is then evaluated: a request that needs review remains
+`proposed`; an eligible request with an active assigned wallet on the exact
+network becomes `approved` with an `awaiting_signature` execution. Submitted URL credentials,
+fragments, non-HTTPS or private destinations, unsafe redirects, unsupported
+networks/assets/methods, malformed responses, and oversized data are rejected.
+
+The result endpoint is scoped to the authenticated originating agent. Before an
+x402 request has an approved execution it returns `409`. After approval it
+returns `200` with `cart_item_id`, current status, optional transaction
+reference, network, and asset, including while the execution is
+`awaiting_signature`, `authorized`, `submitted`, `failed`, or
+`outcome_unknown`. MIME type, base64 `body`, and
+`body_encoding="base64"` are present only after `succeeded`; earlier or failed
+states contain no paid body. It never returns `PAYMENT-SIGNATURE`, the MetaMask
+signature, the wallet address, or a server credential. The OpenClaw tool first
+checks for `succeeded`, then decodes the body only within its own bounded result.
 
 At the FastAPI endpoint, omitting the managed pair creates a legacy item, even
 if the human later clicks **Approve**. The narrower OpenClaw tool rejects such
@@ -406,6 +466,8 @@ optional purchase ID, amount, currency, fixed error code, and occurrence time.
 | `POST` | `/api/v1/cart-items/{cart_item_id}/approve` | User | Approve a proposed item with an assigned payment method |
 | `POST` | `/api/v1/cart-items/{cart_item_id}/cancel` | User | Cancel a proposed item |
 | `POST` | `/api/v1/cart-items/{cart_item_id}/credential/reveal` | User + current password | Reveal the merchant email/password and login URL |
+| `GET` | `/api/v1/cart-items/{cart_item_id}/x402/signing-request` | User | Read the frozen requirement and selected wallet after approval |
+| `POST` | `/api/v1/cart-items/{cart_item_id}/x402/authorize` | User | Validate a MetaMask payment payload and submit the paid request once |
 
 Approve body:
 
@@ -425,10 +487,50 @@ never written to PostgreSQL, Redis, a file, an event, or a selector map. Worker
 restart or expiry makes it unavailable. Local direct methods are excluded from
 automatic selection, so this approval is always a human action.
 
+For an x402 item, approval accepts the same `payment_method_id` and optional
+note but requires a `kind=wallet` method assigned to the agent on the frozen
+network. It creates the execution in `awaiting_signature`; CVC is prohibited.
+The signing-request response contains the original normalized
+`payment_required` object and safe selected `wallet` metadata. The browser
+builds the x402 v2 exact-EVM payload, switches MetaMask to the required chain,
+and signs it; Permit2 requirements may first require a disclosed bounded token
+allowance transaction.
+
+Authorization body:
+
+```json
+{
+  "payment_payload": {
+    "x402Version": 2,
+    "resource": {"url": "https://api.example.test/paid-report"},
+    "accepted": {"scheme": "exact", "network": "eip155:84532"},
+    "payload": {"authorization": {}, "signature": "0x..."}
+  }
+}
+```
+
+The shown nested fields are illustrative; the server validates the complete
+current x402 envelope against the frozen requirement rather than trusting
+browser-provided payment facts. It recovers the signer, prevents replay and
+concurrent submission, records `authorized` then the durable `submitted`
+boundary, and performs exactly one paid `GET`. A verified result becomes
+`succeeded`; a definite failure becomes `failed`; ambiguity after submission
+becomes `outcome_unknown`. The payload is never exposed through cart reads or
+to the agent.
+
+Human cart reads include the frozen x402 metadata. Their
+`x402.transaction` field is `null` unless the execution is terminal and the
+stored receipt transaction is a normalized hash bound to the frozen network,
+payer, and optional amount. Authenticated human and agent read endpoints also
+close an overdue `submitted` execution as `outcome_unknown` after the HTTP
+timeout recorded at authorization plus `X402_RECONCILIATION_GRACE_SECONDS`.
+This reconciliation writes one terminal event and never repeats the paid
+request.
+
 Cancel accepts an optional `note`. Only `proposed` items can currently be
-manually approved or cancelled. Items approved by policy are always unmanaged;
-they appear in the web Approved queue but cannot be cancelled through the
-current state machine. Credential reveal requires the platform user's current
+manually approved or cancelled. Policy-approved items may be legacy, managed
+card checkout, or x402; they appear in the web Approved queue but cannot be
+cancelled through the current state machine. Credential reveal requires the platform user's current
 password in the body and should be treated as highly sensitive; the response
 must not be cached or logged.
 
@@ -439,7 +541,7 @@ proposed -> approved -> purchased
     |
     +-----> cancelled
 
-unmanaged policy + active assignment -> approved -> purchased
+eligible policy + compatible active assignment -> approved -> execution or legacy completion
 ```
 
 For items with `checkout`, approval additionally creates:
@@ -450,6 +552,14 @@ queued -> running -> succeeded
                   -> action_required
                   -> outcome_unknown
 outcome_unknown -> succeeded  (verified hosted-sandbox reconciliation only)
+```
+
+For x402 items, approval and authorization create:
+
+```text
+awaiting_signature -> authorized -> submitted -> succeeded
+                                             -> failed
+                                             -> outcome_unknown
 ```
 
 Only `succeeded` transitions the cart item to `purchased`. The other terminal
@@ -507,6 +617,11 @@ Health responses contain only a simple message.
   while Redis publication and other business events remain best effort.
 - More reviewed merchant adapters; the implemented executor rejects arbitrary
   merchants and interactive challenges.
+- Delegated/smart-account wallet authority for unattended payments. The
+  implemented MetaMask connector requires one explicit signature per x402
+  payment.
+- Facilitator/chain reconciliation and durable payment-identifier workflows for
+  x402 `outcome_unknown` results; the current safety behavior is no retry.
 - Cursor pagination and bounded page sizes.
 - Refresh-session management, logout, recovery, and step-up token semantics.
 - Request-wide safe error envelope and correlation ID.

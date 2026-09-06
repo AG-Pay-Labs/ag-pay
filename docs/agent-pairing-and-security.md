@@ -95,11 +95,15 @@ Login should use generic failure messages and rate limiting. The code currently 
 | Exchange pairing token | No | Before bearer issuance | Valid one-time token only |
 | Send heartbeat | No | Own identity | No |
 | Manage/assign payment methods | Yes | No | No |
+| Prove ownership of a wallet address | Yes, through wallet UI | No | No |
 | Read/update per-agent payment policies | Yes | No | No |
 | Propose cart item | No | Own identity | No |
 | Approve/cancel cart item | Yes | No | No |
 | Record legacy approved purchase | No | Originating agent only | No |
 | Execute managed checkout | No | No; trusted platform worker only | No |
+| Request an x402 paid resource | No | Own identity | No |
+| Approve/sign/submit an x402 payment | Approve when required and sign; the backend submits | No | No |
+| Read a successful bounded x402 result | Yes through owned item | Originating agent only | No |
 | Read sanitized checkout outcomes | No | Originating agent only | No |
 | List all purchase history | Yes | No | No |
 | Reveal purchase credential | Yes, with current password | No | No |
@@ -108,8 +112,9 @@ Every lookup is owner or agent scoped. Authorization must never rely on an owner
 
 ## Purchase authorization controls
 
-Human approval binds a managed cart item to one payment-method ID. A legacy
-policy-derived approval can bind only an unmanaged proposal. Completion
+Human approval or an eligible server-side policy decision binds a cart item to
+one payment-method ID. Managed card and x402 requests may be policy-approved
+only when their normal compatibility and execution checks pass. Completion
 rechecks that:
 
 - the item belongs to the authenticated agent;
@@ -121,12 +126,21 @@ rechecks that:
 - no purchase already exists for the cart item.
 
 Only a human user can call the approve/cancel and policy-management endpoints.
-During creation of an unmanaged proposal, FastAPI may apply the owner's stored
-policy and select an active assigned card; the agent cannot supply the policy,
-threshold, owner, or selected card. A proposal with managed checkout fields is
-always `proposed` until that human endpoint approves it. Missing policy data,
-threshold-currency mismatch, and absent active assignments fail safe to
-`proposed`.
+During proposal creation, FastAPI may apply the owner's stored policy and select
+an active assigned compatible method; the agent cannot supply the policy,
+threshold, owner, or selected method. Managed card checkout queues only after
+the same safety checks used during human approval, while x402 can advance only
+to `awaiting_signature`. Missing policy data, threshold-currency mismatch, and
+absent compatible assignments fail safe to `proposed`.
+
+An x402 request adds a second, wallet-specific authorization layer. Policy may
+select an active assigned wallet on the frozen CAIP-2 network; otherwise the
+owner selects it during approval. The owner must then connect the same address
+in MetaMask and sign the exact EIP-712 payment payload. Enrollment
+and payment challenges are distinct: proving address ownership cannot authorize
+a payment. FastAPI compares every submitted field with the frozen x402
+requirement, crosses a one-shot durable submission boundary, and never returns
+the payment proof to the agent. MetaMask connection is not delegation.
 
 For OpenClaw, the purchase tool call must itself supply both
 `checkout_adapter` and `checkout_url` to request managed execution; the plugin
@@ -195,16 +209,20 @@ The pairing response should show the human the installation metadata and request
 | Pairing replay | Token consumed atomically | Nonce and public-key proof |
 | Agent token leak | High entropy, digest-only storage, expiry/revocation | Rotation, scopes, proof of possession, shorter TTL |
 | Compromised agent | Default human review, owner-set policy, active assignment requirement | Issuer-enforced amount/merchant limits, risk controls, alerts |
-| Agent self-approval/policy change | Policy management requires owner JWT; server evaluates stored policy and selects card | Automated audience/policy-integrity tests, durable audit, step-up for permissive modes |
+| Agent self-approval/policy change | Policy management requires owner JWT; server evaluates stored policy and selects a compatible assigned payment method | Automated audience/policy-integrity tests, durable audit, step-up for permissive modes |
 | Cross-tenant IDOR | Owner-scoped queries | Systematic negative tests and database tenant invariants |
 | Double purchase | Unique purchase per cart item | Idempotency record, execution lease, reconciliation/unknown state |
-| SSRF from product URL | Backend does not fetch submitted URLs | Egress controls if fetching is added |
+| SSRF from ordinary product URL | Backend does not fetch ordinary submitted URLs | Preserve the no-fetch rule outside reviewed services |
+| SSRF from x402 resource URL | Dedicated client requires public HTTPS, blocks credentials/private and metadata addresses, constrains redirects, DNS, size, and timeout | Isolated egress proxy, DNS pinning/rebinding tests, destination audit |
+| Wallet challenge replay | Short-lived owner/network-bound challenge consumed once; recovered signer must match | Step-up authentication, attempt limits, durable audit |
+| x402 proof theft or mutation | Exact frozen requirement validation, proof excluded from normal serializers/logs/agent APIs | Hardware-backed/session-bound consent where supported |
+| Duplicate or ambiguous x402 submission | Row-locked one-shot `submitted` transition; post-submit uncertainty becomes `outcome_unknown` | Facilitator/chain reconciliation and payment identifiers |
 | Secret leakage | Encrypted password, redacted serializers | Central log redaction, managed secret store, durable audit |
 | Redis loss | PostgreSQL remains business source of truth | DB-backed outbox/leases and recovery jobs |
 
 ## Minimum security test set
 
-- Cross-user reads and mutations fail for agents, cards, cart items, purchases, subscriptions, and credentials.
+- Cross-user reads and mutations fail for agents, payment methods, wallet challenges, cart items, purchases, subscriptions, and credentials.
 - Human tokens fail on every agent endpoint; agent tokens fail on human endpoints.
 - A pairing token works exactly once and fails after expiry or rotation.
 - A revoked or expired agent token cannot heartbeat, propose, or complete.
@@ -216,3 +234,9 @@ The pairing response should show the human the installation metadata and request
 - Concurrent completion attempts create at most one purchase.
 - Merchant passwords never appear in standard serializers or event payloads.
 - Logs are scanned for authorization headers, `pair_`/`agt_` tokens, password fields, PAN-like values, and CVC fields.
+- Wallet challenges expire and work once; wrong owner/address/network and
+  signature replay fail without enrollment.
+- x402 rejects unsupported versions, networks, assets, methods, mutated typed
+  data, disabled/unassigned wallets, and concurrent duplicate authorization.
+- A post-submit timeout becomes `outcome_unknown` and causes no automatic
+  second paid request; payment proofs never appear in logs or agent responses.

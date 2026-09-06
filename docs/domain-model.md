@@ -4,11 +4,12 @@
 
 The `0.1.0` prototype persists `User`, `Agent`, `PaymentRuleSet`,
 `PaymentMethod`, `StoredCardCredential`, `AgentPaymentMethod`,
-`PurchaseCredential`, `CartItem`,
+`WalletConnectionChallenge`, `PurchaseCredential`, `CartItem`,
 `CheckoutExecution`, `CheckoutStatusTransition`, `CheckoutEvent`, `Purchase`,
-and `Subscription`.
+`X402Payment`, and `Subscription`.
 Personal/business billing information is embedded as a validated value object
-on `PaymentMethod`.
+on card `PaymentMethod` records. Wallet records contain only verified public
+address/network metadata.
 
 `AgentChallenge`, reusable `MerchantAccount`, durable `AuditEvent`,
 `IdempotencyRecord`, detailed `CheckoutAttempt`, and general `OutboxEvent` are
@@ -27,12 +28,15 @@ erDiagram
     AGENT ||--o{ AGENT_PAYMENT_METHOD : receives
     PAYMENT_METHOD ||--o{ AGENT_PAYMENT_METHOD : assigned_through
     USER ||--o{ STORED_CARD_CREDENTIAL : owns
+    USER ||--o{ WALLET_CONNECTION_CHALLENGE : requests
     PAYMENT_METHOD ||--o| STORED_CARD_CREDENTIAL : may_back
     AGENT ||--o{ PURCHASE_CREDENTIAL : creates
     AGENT ||--o{ CART_ITEM : proposes
-    PURCHASE_CREDENTIAL ||--|| CART_ITEM : belongs_to
+    CART_ITEM ||--o| PURCHASE_CREDENTIAL : may_have
     PAYMENT_METHOD o|--o{ CART_ITEM : selected_for
     CART_ITEM ||--o| CHECKOUT_EXECUTION : may_queue
+    CART_ITEM ||--o| X402_PAYMENT : may_require
+    CHECKOUT_EXECUTION o|--o| X402_PAYMENT : may_authorize
     CHECKOUT_EXECUTION ||--|{ CHECKOUT_STATUS_TRANSITION : records
     CHECKOUT_EXECUTION ||--o| CHECKOUT_EVENT : terminates_with
     CART_ITEM ||--o| PURCHASE : becomes
@@ -94,15 +98,19 @@ The evaluator compares the cart total `unit_price × quantity`, not unit price. 
 
 ### PaymentMethod
 
-A provider-tokenized or local opaque card reference plus safe display metadata
-and billing details.
+A discriminated card or wallet payment method. `kind=card` contains a
+provider-tokenized/local opaque card reference, safe display metadata, and
+billing details. `kind=wallet` contains a verified public EVM address on one
+supported CAIP-2 network and no fabricated card fields.
 
 | Field group | Representative fields |
 | --- | --- |
 | Ownership/display | `id`, `owner_id`, `display_name`, `status` |
+| Discriminator | `kind` (`card` or `wallet`) |
 | Provider | `provider`, `provider_payment_method_id` |
 | Safe card metadata | `card_brand`, `card_last4`, `expiry_month`, `expiry_year` |
 | Billing | `billing_profile_type`, `billing_details` JSON |
+| Safe wallet metadata | address and normalized address, CAIP-2 network, chain ID, verification time |
 
 Status is `active` or `disabled`. The unique `(owner_id, provider,
 provider_payment_method_id)` constraint prevents duplicate attachment for one
@@ -117,6 +125,21 @@ Disabling a local method also deletes its encrypted credential row.
 - business: legal name, VAT number, optional registration number, contact name/email/phone, and address.
 
 Country is an ISO alpha-2 code. VAT normalization and external verification are not implemented yet. Storing billing details as JSON accelerates the prototype but separate profile/address tables may be preferable when profiles become reusable or country validation expands.
+
+Wallet fields are required only for `kind=wallet`; card and billing fields are
+required only for `kind=card`. A database check enforces the separation. The
+wallet uniqueness key combines owner, provider, network, and normalized
+address, allowing the same address on a distinct supported network to be an
+explicitly separate assignment.
+
+### WalletConnectionChallenge
+
+A short-lived, one-use proof that the signed-in owner controls a wallet
+address. It stores owner/provider, checksummed and normalized address, CAIP-2
+network, chain ID, human-readable message, expiry, and optional consumption
+time. FastAPI row-locks the challenge, rejects expiry/replay, recovers the
+MetaMask signer, and consumes it before creating the wallet payment method.
+The signature is not stored.
 
 ### StoredCardCredential
 
@@ -136,11 +159,12 @@ PostgreSQL and Redis.
 
 ### AgentPaymentMethod
 
-The many-to-many authorization between an agent and a card.
+The many-to-many authorization between an agent and a payment method.
 
 The composite primary key `(agent_id, payment_method_id)` makes assignment idempotent. Creation verifies both resources share the current user. Removing an assignment blocks new approval/completion but preserves attribution through direct purchase references.
 
-One card can serve many agents and one agent can have many cards.
+One payment method can serve many agents and one agent can have many payment
+methods.
 
 ### PurchaseCredential
 
@@ -153,15 +177,20 @@ The external merchant login created or used for one cart item, allowing the huma
 | `encrypted_password` | Fernet-encrypted password; not serialized normally |
 | `login_url` | Optional merchant sign-in URL |
 
-Each `CartItem` has exactly one credential and each credential belongs to one item. This implements the per-purchase account requirement without assuming merchant identities are safely reusable. A future reusable `MerchantAccount` may normalize credentials by canonical merchant origin.
+Ordinary card proposals have exactly one credential and each credential belongs
+to one item. x402 resource requests have no merchant-login credential. This
+implements the per-purchase account requirement without inventing credentials
+for API resources. A future reusable `MerchantAccount` may normalize
+credentials by canonical merchant origin.
 
 ### CartItem
 
-The atomic cart, rationale, and human-decision unit.
+The atomic cart, rationale, and human-decision unit. It has at most one purchase
+credential; x402 items intentionally have none.
 
 | Field group | Representative fields |
 | --- | --- |
-| Attribution | `id`, `owner_id`, `agent_id`, `credential_id` |
+| Attribution | `id`, `owner_id`, `agent_id`, optional `credential_id` |
 | Product | `title`, `description`, `product_url`, optional `merchant`, `quantity` |
 | Managed checkout | optional `checkout_adapter` and `checkout_url` |
 | Rationale | `reason` |
@@ -178,15 +207,19 @@ pass queue safety checks. OpenClaw
 creates a managed item only when the purchase tool call explicitly supplies
 both `checkout_adapter` and `checkout_url`; neither the plugin nor playground
 adds those fields from configuration.
+An x402 cart item carries `checkout_adapter=x402`, stores the resource URL as
+its checkout URL, and receives an attached `X402Payment` when discovery
+succeeds. It has no merchant-login credential. An `adapter_key=x402` execution
+is linked only after policy or the owner approves the item.
 
 Current state machine:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> proposed: review required or no eligible card
-    [*] --> approved: policy permits + eligible assigned card
+    [*] --> proposed: review required or no eligible method
+    [*] --> approved: policy permits + eligible assigned method
     [*] --> proposed: review required or managed queue checks fail
-    proposed --> approved: human approves and selects card; managed item also queues job
+    proposed --> approved: human approves and selects method; execution may start
     proposed --> cancelled: human cancels
     approved --> purchased: worker verifies managed checkout or agent records legacy success
 ```
@@ -213,8 +246,9 @@ The durable, one-per-cart-item managed checkout job and authorization snapshot.
 | Safe result | `completed_at`, `error_code`, fixed `error_message`, optional `merchant_order_reference` |
 | Human operations | optional `browserbase_session_id` (human API only) |
 
-`cart_item_id` is unique. Status is `queued`, `running`, `succeeded`, `failed`,
-`action_required`, or `outcome_unknown`. Approval snapshots operator-owned
+`cart_item_id` is unique. Status is `queued`, `running`, `awaiting_signature`,
+`authorized`, `submitted`, `succeeded`, `failed`, `action_required`, or
+`outcome_unknown`. Approval snapshots operator-owned
 adapter selectors and origins so later configuration edits cannot silently
 broaden an already approved grant.
 
@@ -259,6 +293,22 @@ reconciliation can convert a proven paid `outcome_unknown` execution to
 `succeeded`, create its purchase, and release the method without any payment
 resubmission. Other unknown or interactive outcomes remain quarantined until a
 separate operator/provider resolution.
+
+### X402Payment
+
+The one-to-one x402 data attached first to a cart item, with a nullable execution
+link until approval. It stores the immutable HTTPS resource URL, complete
+`PAYMENT-REQUIRED` envelope, selected requirement, CAIP-2 network, asset
+contract/symbol/decimals, atomic amount, recipient, and allowlisted transfer
+method (`eip3009` or `permit2`). It may also store a hash of the submitted
+payment proof, safe response status/MIME type, encrypted bounded response body,
+parsed `PAYMENT-RESPONSE`, and transaction reference.
+
+The signed payment payload itself is not a reusable credential and is excluded
+from ordinary serialization. A unique proof hash plus row-locked status
+transition prevents concurrent resubmission. The paid result is returned only
+to the originating agent after `succeeded`, encoded as base64 so arbitrary
+bounded bytes can be represented safely.
 
 ### CheckoutStatusTransition
 
@@ -313,8 +363,8 @@ the originating agent reports a legacy sandbox/external completion.
 The human purchase response is assembled with the source cart item's product
 and account-email snapshot. A sanitized merchant order reference supports
 manual reconciliation; it is intentionally absent from the OpenClaw event.
-Deleting an agent/card referenced by purchases is restricted or converted to a
-soft state change.
+Deleting an agent or payment method referenced by purchases is restricted or
+converted to a soft state change.
 
 ### Subscription
 
@@ -338,6 +388,8 @@ There is at most one subscription per purchase. Updating status tracks the platf
 - Missing policy data, invalid threshold data, and threshold-currency mismatch require review.
 - Automatic approval requires an active assigned payment method; without one the item remains proposed.
 - Only an active assigned method can approve or execute a cart item.
+- Card checkout requires `kind=card`; x402 approval requires `kind=wallet` on
+  the selected requirement's exact CAIP-2 network.
 - A local direct method is never selected by automatic approval; it requires a
   human-managed proposal approval with a fresh CVC.
 - Stored direct-card PAN is encrypted and tenant scoped. CVC is never durable,
@@ -362,15 +414,28 @@ There is at most one subscription per purchase. Updating status tracks the platf
 - Disabling a payment method removes its active assignments but does not erase history.
 - Revoking an agent clears its authentication material but does not erase purchase history.
 - Merchant passwords are encrypted and excluded from ordinary serializers.
+- Wallet enrollment challenges expire, are owner/network/address bound, and
+  are consumed once; no private key or reusable enrollment signature is stored.
+- x402 accepts only configured version/scheme/network/asset/transfer-method
+  combinations, validates the payment payload against the frozen requirement,
+  and allows one durable submission transition.
+- x402 signed payloads are excluded from agent/normal human serializers and
+  logs; successful bounded bodies are encrypted at rest.
 
 ## Money, URLs, and time
 
-- Money is stored as `NUMERIC(18,2)` and represented as a fixed-precision decimal plus uppercase three-letter currency. Binary floating-point storage is prohibited.
-- Two decimal places make the prototype appropriate for common fiat currencies but not every ISO currency. A production currency table or integer minor-unit model is required for zero- and three-decimal currencies.
-- Product and login URLs are validated as absolute HTTP(S) URLs and are not
-  fetched by FastAPI.
+- Money is stored as fixed-precision decimal plus an uppercase three-letter
+  symbol; binary floating-point storage is prohibited. The x402 path preserves
+  configured token precision and separately stores the exact atomic amount and
+  token decimals.
+- Ordinary product and login URLs are validated as absolute HTTP(S) URLs and are
+  not fetched by FastAPI. An x402 resource is also stored as `product_url`, but
+  only the dedicated guarded x402 client fetches it.
 - A managed checkout URL must be HTTPS, use an operator-allowlisted public
   origin, and remain within the adapter's merchant/payment-frame origins.
+- An x402 resource URL must be credential-free HTTPS with no fragment and pass
+  DNS/IP, redirect, port, timeout, and size controls before either discovery or
+  paid submission.
 - Merchant display identity remains a string; the execution authorization uses
   the normalized checkout origin instead.
 - Persisted timestamps use timezone-aware UTC and APIs emit an explicit offset.
@@ -400,6 +465,28 @@ merchant success marker and order reference were observed; it is not issuer
 authorization, settlement, or clearing evidence. Both rails record
 `submitted_at` before the first secret-field mutation and forbid automatic
 post-boundary resubmission.
+
+## x402 execution lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> awaiting_signature: policy or human selects matching wallet
+    awaiting_signature --> authorized: exact signed payload validates
+    authorized --> submitted: one-shot paid request boundary
+    submitted --> succeeded: paid response and payment response validate
+    submitted --> failed: definitive paid-resource rejection
+    submitted --> outcome_unknown: transport/settlement ambiguity or stale deadline
+```
+
+There is no automatic transition out of `outcome_unknown`. An invalid or
+rejected signature does not cross the submission boundary and leaves the row in
+`awaiting_signature`; an expired frozen authorization may require a fresh
+payment request. Authenticated polling closes a stale `submitted` row after its
+frozen HTTP timeout plus reconciliation grace; that transition writes a durable
+event but never sends the request again. The ordinary checkout worker does not
+claim or execute x402 rows. A transaction reference is exposed only when a
+terminal receipt passed the frozen network, payer, and optional amount binding
+checks.
 
 ## Target supporting entities
 

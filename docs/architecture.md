@@ -12,6 +12,12 @@ encrypted PAN. Redis provides agent presence and best-effort domain-event
 transport; it never carries CVC. Approval-time CVC is handed to the worker's
 private in-memory broker and consumed once.
 
+The web app also integrates an extensible EVM-wallet connector registry, with
+MetaMask as the first connector. Wallet enrollment stores a verified address,
+not signing authority. For x402 v2, FastAPI freezes an allowlisted HTTP payment
+requirement, the owner signs it interactively, and FastAPI performs one paid
+request while keeping the proof out of agent and model context.
+
 ```mermaid
 flowchart LR
     U["Platform user"] -->|"Browser over same origin"| WEB["Next.js management UI + BFF"]
@@ -19,6 +25,8 @@ flowchart LR
     A["OpenClaw-like agent"] -->|"Pair, heartbeat, propose, receive outcome"| API
     API --> PG["PostgreSQL"]
     API --> R["Redis presence + Streams"]
+    WEB -->|"Connect + explicit signatures"| MM["MetaMask"]
+    API -->|"Guarded discovery + one paid GET"| X402["x402 resource server"]
     API -->|"Approval-time CVC over private Unix socket"| W["Trusted checkout worker + in-memory CVC broker"]
     PG -->|"Durable job; encrypted local PAN when selected"| W
     W -->|"Observe empty form only"| MAP["Stagehand selector mapping"]
@@ -57,13 +65,19 @@ selector map, then fixed JavaScript/Playwright performs fill and submit. A
 merchant success marker/order reference is merchant-observed evidence only,
 not issuer authorization or settlement proof.
 
+The x402 path is separate from the browser checkout worker. It accepts only
+x402 v2 `exact` EVM requirements on configured networks/assets, uses a wallet
+assigned to the originating agent, and durably marks the irreversible
+submission boundary before one paid HTTP request. A connected MetaMask account
+does not support unattended payments; every request needs an owner signature.
+
 ## Goals and tradeoffs
 
 The architecture prioritizes:
 
 - tenant isolation and distinct human/agent principals;
 - human review by default, with explicit owner-configured and fail-safe per-agent policy evaluation;
-- attributable agent/card/purchase relationships;
+- attributable agent/payment-method/purchase relationships;
 - one transactional database boundary while the domain evolves;
 - narrow, isolated secret paths based on provider references or encrypted local
   PAN, with just-in-time retrieval and no durable CVC;
@@ -83,6 +97,8 @@ The web application lives at `dev/ag-pay-platform/apps/web`. It uses the Next.js
 - agent creation/pairing, re-pairing, revocation, and payment-method assignment;
 - safe sandbox/provider payment-method entry plus a feature-gated local
   direct-card enrollment form for personal or business billing profiles;
+- a **Payment methods** surface with Cards and Wallets tabs, MetaMask ownership
+  proof, Base/Base Sepolia selection, and interactive x402 authorization;
 - per-agent purchase-review rules with `always` as the default;
 - cart review and approve/cancel decisions, ordered managed-checkout status
   timelines, active-session inspection, terminal outcome toasts, and
@@ -93,10 +109,11 @@ The web application lives at `dev/ag-pay-platform/apps/web`. It uses the Next.js
 | --- | --- |
 | `/login`, `/register` | Human account access |
 | `/overview` | Setup progress, pending decisions, connectivity, and recent activity |
-| `/approvals` | Proposed, approved, and historical review; human decisions and credential reveal |
+| `/approvals` | Proposed, in-progress, attention, and historical review; human decisions, MetaMask x402 authorization, and credential reveal |
 | `/rules` | Per-agent `always`, recurrence, total-threshold, combined, or `never` review modes |
 | `/agents` | Compact OpenClaw/Hermes identity cards and detail sheets for connectivity, assignments, re-pair, and revoke |
-| `/cards` | Masked card presentation, provider-reference entry, and feature-gated local encrypted-PAN enrollment |
+| `/payment-methods` | Cards and Wallets tabs, masked card management, MetaMask enrollment, chain metadata, and x402 authorization |
+| `/cards` | Compatibility redirect to `/payment-methods?tab=cards` |
 | `/purchases` | Completed purchase attribution and details |
 | `/subscriptions` | Monthly/yearly commitments and local tracking status |
 
@@ -108,12 +125,12 @@ The browser calls same-origin `/api/auth/*` routes for session establishment and
 
 The API lives at `dev/ag-pay-platform/apps/api` and is packaged as `ag_platform_api`. It is one deployable modular monolith with:
 
-- route modules for auth, human agent management, agent-facing calls, payment methods/assignments, per-agent payment policies, cart decisions, and purchase/subscription history;
+- route modules for auth, human agent management, agent-facing calls, payment methods/assignments, per-agent payment policies, cart decisions, x402 discovery/authorization/results, and purchase/subscription history;
 - Pydantic schemas for validation and secret-safe serialization;
 - SQLAlchemy async models and sessions;
 - Alembic migrations;
 - password/token/credential security helpers;
-- durable checkout queue and sanitized agent outcome routes;
+- durable checkout queue, one-shot x402 execution, and sanitized agent outcome routes;
 - a small Redis broker and presence adapter.
 
 Route handlers currently contain most workflow logic, while payment-policy evaluation is an explicit service. As behavior grows, the remaining approval, state-transition, and provider rules should move into domain services while database constraints remain the concurrency backstop.
@@ -122,7 +139,7 @@ Route handlers currently contain most workflow logic, while payment-policy evalu
 
 The TypeScript integration lives in `dev/ag-plugin-openclaw`. It adapts the
 versioned agent API into OpenClaw tools, a pairing CLI, and a heartbeat service;
-FastAPI remains authoritative for identity, tenant scope, approval policy, card
+FastAPI remains authoritative for identity, tenant scope, approval policy, payment-method
 assignment, checkout authorization, and purchase transitions. The plugin never
 receives Browserbase, issuer, card, or merchant-password secrets; it polls a
 PostgreSQL-backed cursor feed and injects only fixed, sanitized outcomes into
@@ -136,6 +153,10 @@ the call omits either field, the plugin rejects it before contacting AG Pay.
 Older or direct API-created records without the pair remain legacy
 approval-only proposals.
 
+The plugin's x402 tools may request a resource and retrieve its bounded result
+after success. They cannot select a wallet, obtain a signing request or payment
+payload, or invoke the human authorization endpoint.
+
 The `dev/ag-openclaw-playground` repository is the local integration harness.
 Its Docker build packages the sibling plugin source, installs it into a pinned
 OpenClaw release, keeps tokens in SecretRef-backed storage, and exposes the
@@ -145,10 +166,12 @@ does not prove that a purchase occurred.
 
 ### PostgreSQL
 
-PostgreSQL owns all durable users, enrollment data, token hashes, cards,
+PostgreSQL owns all durable users, enrollment data, token hashes, payment methods,
 assignments, per-agent payment policies, cart items, encrypted purchase
 credentials, checkout executions, sanitized checkout events, purchases, and
-subscriptions. In the local direct-card research mode it also owns one
+subscriptions. It also stores one-use wallet challenges and the frozen safe
+x402 requirement/result metadata; successful paid response bodies are
+encrypted at rest. In the local direct-card research mode it owns one
 tenant-scoped `StoredCardCredential` per local method containing only encrypted
 PAN; CVC has no durable model. An execution may persist the validated
 `resolved_form_config`, which contains selectors only.
@@ -159,14 +182,16 @@ Important constraints include:
 - unique provider reference per owner/provider;
 - at most one encrypted local credential per payment method, with an explicit
   owner foreign key;
-- composite primary key for each agent/card assignment;
+- composite primary key for each agent/payment-method assignment;
 - reusable owner-scoped payment rule sets, with at most one set assigned to each agent and threshold fields constrained to threshold modes;
 - one credential and at most one purchase per cart item;
 - at most one managed checkout execution and one terminal checkout event per cart item;
 - an ordered status-transition history for every managed checkout execution;
 - at most one subscription per purchase;
 - unique provider reference per payment method;
-- restrictive foreign keys for historically attributed agents, cards, cart items, and purchases.
+- restrictive foreign keys for historically attributed agents, payment methods, cart items, and purchases;
+- unique, short-lived, consumed wallet challenges and exactly one x402
+  execution/submission winner per cart item.
 
 UUIDs are external identifiers. Monetary values use fixed-precision `NUMERIC`, and timestamps are timezone aware.
 
@@ -175,7 +200,7 @@ UUIDs are external identifiers. Monetary values use fixed-precision `NUMERIC`, a
 Redis has two prototype roles:
 
 1. Agent presence keys with bounded TTL, refreshed at pairing and heartbeat.
-2. A capped Redis Stream for best-effort domain events such as agent connected, card assigned, payment policy updated, cart proposed/approved, and purchase completed.
+2. A capped Redis Stream for best-effort domain events such as agent connected, payment method assigned, payment policy updated, cart proposed/approved, and purchase completed.
 
 PostgreSQL remains authoritative. If Redis is unavailable, business commits are not rolled back merely because a notification cannot publish. That is suitable for UI hints but means the Stream is not a durable audit trail or guaranteed work queue.
 
@@ -262,6 +287,7 @@ flowchart TB
       UI["Browser UI"]
       AG["Agent runtime"]
       MER["Merchant site"]
+      XRS["x402 resource server / facilitator"]
     end
     subgraph Control["Agent Wallet control plane"]
       BFF["Next.js BFF + HttpOnly session cookie"]
@@ -273,6 +299,9 @@ flowchart TB
       HF["Hosted fields / tokenization"]
       PI["PSP or card issuer"]
     end
+    subgraph WalletBoundary["Owner-controlled wallet boundary"]
+      MM["MetaMask private keys + consent UI"]
+    end
     subgraph LocalResearch["Local direct-card boundary (development/test only)"]
       ECPAN["PostgreSQL encrypted PAN"]
       CVC["Worker-memory one-shot CVC"]
@@ -280,6 +309,7 @@ flowchart TB
       OBSERVE["Observe-only selector model"]
     end
     UI --> BFF
+    UI --> MM
     BFF --> API
     AG --> API
     API --> DB
@@ -294,9 +324,11 @@ flowchart TB
     CVC --> WORKER
     WORKER -->|"Selector requests only; no values"| OBSERVE
     WORKER --> MER
+    API -->|"Guarded discovery / paid request"| XRS
+    MM -->|"Enrollment or exact payment signature"| BFF
 ```
 
-The platform treats both human clients and agents as untrusted. The web BFF reduces browser token exposure but does not make browser requests trusted. User JWTs and opaque agent credentials are separate principal types. Submitted URLs, merchant names, rationales, provider references, receipts, and agent capability strings are untrusted input.
+The platform treats both human clients and agents as untrusted. The web BFF reduces browser token exposure but does not make browser requests trusted. User JWTs and opaque agent credentials are separate principal types. Submitted URLs, merchant names, rationales, provider references, receipts, x402 requirements/results, and agent capability strings are untrusted input. MetaMask keeps the private key; signatures received through the BFF are capabilities bound to one challenge or one frozen payment, never reusable server credentials.
 
 ## Core runtime flows
 
@@ -344,6 +376,83 @@ provider-owned `agpay_owner_id` tenant binding directly with Stripe. A
 provider-hosted onboarding flow is still required before production. The local
 direct exception instead checks the encrypted credential's explicit owner and
 payment-method IDs before decrypting in worker memory.
+
+### Connect and assign a wallet
+
+1. The web connector registry discovers MetaMask and asks the owner to select
+   an account and supported chain.
+2. The BFF requests a short-lived challenge. FastAPI binds it to the owner,
+   checksummed address, CAIP-2 network, expiry, and server-generated nonce.
+3. MetaMask signs the challenge. FastAPI recovers the signer, atomically
+   consumes the challenge, and creates a `kind=wallet` payment method containing
+   only safe public metadata.
+4. The owner assigns it through the same tenant-scoped many-to-many association
+   used by cards. Account or chain changes in the extension do not silently
+   rewrite the stored method.
+5. Disabling the method removes current assignments without erasing historical
+   attribution.
+
+The connector contract isolates wallet discovery, connection, account/chain
+state, switching, typed-data signing, and transaction submission. A future
+wallet connector can implement that contract without changing server payment
+methods. No connector may cache a private key or payment signature.
+
+### Request and authorize an x402 resource
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant API
+    participant Resource as x402 resource
+    participant DB as PostgreSQL
+    participant User
+    participant Web
+    participant Wallet as MetaMask
+
+    Agent->>API: POST /agent/x402-payment-requests
+    API->>Resource: Guarded discovery GET (no payment)
+    Resource-->>API: 402 + PAYMENT-REQUIRED
+    API->>DB: Validate/allowlist, freeze v2 requirement, evaluate policy
+    API-->>Agent: proposed or policy-approved cart item
+    opt Review required
+        User->>API: Approve with assigned matching wallet
+    end
+    API->>DB: awaiting_signature
+    Web->>API: GET x402/signing-request
+    API-->>Web: Frozen exact x402 requirement + selected wallet
+    Web->>Wallet: Switch chain / bounded Permit2 approval if required
+    Web->>Wallet: Sign exact payment typed data
+    Web->>API: POST x402/authorize
+    API->>DB: Validate payload; authorized then submitted atomically
+    API->>Resource: One GET + PAYMENT-SIGNATURE
+    Resource-->>API: Paid response + PAYMENT-RESPONSE
+    API->>DB: Encrypt success body; succeeded, failed, or outcome_unknown
+    Agent->>API: GET /agent/cart-items/{id}/x402/result
+    API-->>Agent: Bounded result only after success
+```
+
+Discovery and payment use the same immutable HTTPS `GET` URL. The outbound
+client blocks credentials, non-public destinations, unsafe redirects,
+unsupported networks/assets/transfer methods, oversized data, and ambiguous
+requirements. FastAPI revalidates the signer and every payment field against
+the frozen record before submission. It never returns the payment proof to the
+agent.
+
+The x402 execution states are `awaiting_signature`, `authorized`, `submitted`,
+`succeeded`, `failed`, and `outcome_unknown`. A rejected or invalid signature
+does not submit and can be attempted again while the frozen requirement remains
+valid. Any timeout or indeterminate result after `submitted` is retained for
+reconciliation and never automatically resubmitted. If a process dies after
+the durable submission boundary, an authenticated cart, result, or event read
+moves the overdue execution one way to `outcome_unknown` after its frozen HTTP
+deadline plus grace. The transition emits a durable event and performs no
+outbound request.
+
+Only a normalized transaction hash from a receipt that matches the frozen
+network, payer, and optional amount is exposed as terminal reconciliation
+evidence. The human **Approvals** view pairs that hash with a static supported
+chain explorer; unbound receipt fields remain hidden.
+See [x402 wallet payments](./x402-wallet-payments.md).
 
 ### Configure reusable review rules
 
@@ -425,7 +534,7 @@ legacy rule permits automatic approval, the implementation deterministically
 selects one active assigned method. Without one, the item stays `proposed`.
 
 Cancellation is allowed from `proposed`. Human approval selects a specific
-assigned card. Rule-approved legacy items appear in the same Approved queue but
+assigned compatible payment method. Rule-approved legacy items appear in the same Approved queue but
 never create a managed job. A manually approved legacy item behaves the same:
 the approval is a control-plane decision, not a payment attempt. Checkout data
 is immutable on the cart item, so an existing legacy proposal or approval
@@ -450,7 +559,11 @@ Current guarantees:
 - purchase creation, optional subscription creation, and the cart transition commit together;
 - managed purchase creation and a sanitized terminal agent event commit together;
 - uniqueness prevents duplicate purchase rows and duplicate provider references;
-- card assignment is an idempotent composite-key insert;
+- payment-method assignment is an idempotent composite-key insert;
+- wallet challenge consumption and x402 authorization/submission transitions
+  are row-locked; one concurrent authorization can cross the paid boundary;
+- successful bounded x402 bodies are encrypted at rest and payment proofs are
+  excluded from normal serialization;
 - database commit happens before best-effort event publication.
 
 Required production hardening:
@@ -467,6 +580,12 @@ Required production hardening:
 - Redis unavailable: readiness currently fails, while domain-event publication/presence writes are best effort after business operations. Agent display still derives from PostgreSQL `last_seen_at`.
 - Agent heartbeat missing: show offline after the configured window; do not revoke automatically.
 - Payment method disabled/unassigned after approval: the worker fails closed before submit.
+- Wallet challenge expired, replayed, or signed by another address: fail closed
+  without creating a payment method.
+- x402 account/network/asset/payload mismatch: fail before submission and ask
+  for a fresh signing request where appropriate.
+- x402 transport ambiguity after the durable `submitted` transition: record
+  `outcome_unknown`; never automatically call the paid resource again.
 - Threshold currency mismatch or incomplete/missing policy data: require human review.
 - Rule permits automatic approval but no active assigned method exists: retain `proposed` for human attention.
 - Duplicate completion: database constraints return conflict rather than creating another purchase row.

@@ -24,6 +24,13 @@ operator-configured direct adapter. It is a controlled research facility, not
 a universal checkout, issuer integration, production card vault, or production
 deployment option.
 
+The supervised x402 path has an independent release boundary. Development and
+integration testing should use Base Sepolia USDC; enabling Base mainnet assets
+requires an explicit operator allowlist, reviewed facilitator/resource egress,
+spend controls, reconciliation, and incident ownership. MetaMask remains
+owner-controlled and signs each payment. Do not treat a connected address as a
+server signer or unattended agent permission.
+
 ## Configuration and secrets
 
 - Validate all required configuration at startup and fail with a clear, redacted error.
@@ -93,6 +100,24 @@ server-side deployment. The web-facing API process must use a separate
 environment and secret mount.
 See [Managed checkout](./managed-checkout.md) for the exact local contract.
 
+The x402 service configuration is explicit:
+
+- `X402_ENABLED` is the emergency gate for new discovery and payment
+  submission;
+- `X402_MAINNET_ENABLED` is a second, default-false gate for Base mainnet;
+- `X402_ASSETS` is the JSON allowlist of CAIP-2 network, token contract,
+  symbol/domain metadata, decimals, transfer method, and per-request
+  `max_amount_atomic`;
+- `WALLET_CHALLENGE_TTL_SECONDS` bounds the one-use ownership challenge; and
+- `X402_HTTP_TIMEOUT_SECONDS` and `X402_MAX_RESPONSE_BYTES` bound both guarded
+  discovery and the single paid request.
+
+Keep browser RPC endpoints public or server-side; never bundle a privileged
+RPC/provider secret under a `NEXT_PUBLIC_` name. Egress must fail closed for URL
+credentials, non-HTTPS destinations, non-standard ports,
+private/link-local/reserved/metadata addresses, unchecked redirects, and
+unsupported content sizes. See [x402 wallet payments](./x402-wallet-payments.md).
+
 ## Health and readiness
 
 `/health/live` proves only that the process event loop responds. In `0.1.0`, `/health/ready` executes a PostgreSQL query and Redis `PING`; either dependency failing returns `503`. It does not currently check Alembic schema compatibility.
@@ -122,7 +147,14 @@ complete features.
 
 Every request log includes timestamp, level, environment, request/correlation ID, route template, status, duration, and authenticated actor type/ID when safe. Use route templates rather than full URLs to avoid leaking identifiers and query secrets.
 
-Security/business events should include pairing created/exchanged/failed, credential rotated/revoked, payment method attached/disabled, assignment changed, payment policy changed, policy/manual approval source, cart proposed/approved/cancelled, purchase completed/failed/unknown, purchase credential revealed/rotated, and provider webhook accepted/rejected.
+Security/business events should include pairing created/exchanged/failed,
+credential rotated/revoked, payment method attached/disabled, wallet challenge
+created/consumed/rejected, assignment changed, payment policy changed,
+policy/manual approval source, cart proposed/approved/cancelled, x402
+discovered/authorized/submitted/completed/failed/unknown, purchase
+completed/failed/unknown, purchase credential revealed/rotated, and provider
+webhook accepted/rejected. Event fields must exclude challenge messages,
+signatures, payment payloads, and paid response bodies.
 
 Next.js access and error logs must also redact cookies, authorization headers, request bodies, platform passwords, merchant credentials, pairing tokens, and provider references. Log route templates and correlation IDs rather than full resource URLs where practical.
 
@@ -148,6 +180,9 @@ Track at minimum:
   `action_required`, and `outcome_unknown` reconciliation backlog;
 - aggregate direct-card broker put/take/expiry/failure and form-analysis
   failure counts, without execution, owner, card, selector, or credential labels;
+- wallet challenge expiry/replay/failure totals and x402 discovery,
+  authorization, submission, success, definitive failure, and
+  `outcome_unknown` totals by allowlisted network/asset—not address or payload;
 - webhook verification failures and reconciliation backlog.
 
 Metrics labels must not contain usernames, URLs, merchant-account emails, tokens, or unbounded resource IDs.
@@ -222,6 +257,17 @@ worker boundary as exposure of all corresponding stored PAN ciphertext; rotate
 the broker token independently. Do not attempt to recover CVC from Redis,
 backups, or logs because it must not exist there.
 
+For x402 incidents, disable new discovery/authorization while preserving
+durable request and outcome metadata. Revoke affected wallet assignments, not
+the user's on-chain key; advise the owner separately if wallet compromise is
+suspected. Reconcile every `submitted` or `outcome_unknown` request with the
+resource server, facilitator, and chain before permitting any replacement
+payment. Authenticated polling marks a submission `outcome_unknown` only after
+its frozen HTTP timeout plus `X402_RECONCILIATION_GRACE_SECONDS`; this is a
+terminal no-request transition, not proof that settlement failed. Use only the
+exact-bound transaction hash and network shown in **Approvals** as initial
+operator evidence. Never replay a captured `PAYMENT-SIGNATURE`.
+
 ## Data lifecycle
 
 Before real users, define deletion and retention behavior for platform accounts,
@@ -232,6 +278,10 @@ should be minimized and access restricted. Removing a payment method or agent
 must immediately stop future use even when historical references remain. CVC
 has no retention policy because it is never durable and expires from worker
 memory.
+Wallet ownership signatures and x402 payment proofs are not retained as
+reusable credentials. Apply a defined short retention to expired challenges;
+encrypt any bounded paid response body at rest and delete it according to the
+resource/purchase retention policy.
 
 ## Deployment checklist
 
@@ -244,6 +294,13 @@ memory.
 - Provider webhook verification uses the deployed endpoint secret.
 - Rollback or forward-fix steps are documented.
 - Real payments remain disabled unless provider, issuer, security, and compliance gates are complete.
+- Base Sepolia x402 tests use only test ETH and test USDC. Mainnet x402 remains
+  disabled unless its exact networks/assets, amount limits, facilitator,
+  outbound policy, reconciliation, and incident runbook have been reviewed.
+- Wallet enrollment challenge replay/cross-tenant tests and x402 SSRF,
+  payload-mutation, duplicate-submission, and ambiguous-outcome tests pass.
+- MetaMask signing is presented as interactive; no deployment claims that
+  connecting a wallet delegates authority to the agent or server.
 - `LOCAL_DIRECT_CARD_ENABLED` is false in staging and production; no production
   deployment treats merchant-observed direct-card success as issuer evidence.
 - Managed checkout runs as a separate worker deployment with the same schema

@@ -398,7 +398,7 @@ adapter key is not inferred from a URL.
    `make checkout-worker` running before the API accepts an approval. The
    worker creates the private socket parent and socket; startup fails if their
    ownership/type/mode checks do not establish a worker-private boundary.
-5. In **Cards**, use the direct-card form. Enrollment accepts PAN, expiry, safe
+5. In **Payment methods → Cards**, use the direct-card form. Enrollment accepts PAN, expiry, safe
    billing details, and a display name, but not CVC. The returned method exposes
    only safe metadata and the opaque local reference. Assign it to the agent.
 6. Create a new one-time managed proposal using `research_store` and the exact
@@ -589,7 +589,7 @@ cd ag-pay/dev/ag-pay-platform
 make seed-checkout-demo SEED_USERNAME=your-login-email@example.com
 ```
 
-Refresh **Cards**. The account now has **Stripe demo · succeeds**, **Stripe demo
+Refresh **Payment methods → Cards**. The account now has **Stripe demo · succeeds**, **Stripe demo
 · declines**, and **Stripe demo · 3DS**, each with a complete fake billing
 profile. The database contains safe references and display metadata, not raw
 card fields.
@@ -787,7 +787,7 @@ cd ag-pay/dev/ag-pay-platform
 make seed-checkout-demo SEED_USERNAME=your-login-email@example.com
 ```
 
-Refresh **Cards**. You will see `Stripe demo · succeeds`,
+Refresh **Payment methods → Cards**. You will see `Stripe demo · succeeds`,
 `Stripe demo · declines`, and `Stripe demo · 3DS`, assigned to existing agents.
 No raw card number is stored.
 

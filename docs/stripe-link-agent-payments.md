@@ -259,7 +259,7 @@ and confirm that it completes before debugging AG Pay.
 
 1. Create an agent from the Agents page. Keep its one-time pairing value local;
    do not paste it into chat or a command argument.
-2. Open **Cards**, select **Stripe Link**, and enter only:
+2. Open **Payment methods → Cards**, select **Stripe Link**, and enter only:
    - the `csmrpd_...` ID from `link-cli payment-methods list`;
    - the corresponding brand, last four digits, and expiry; and
    - the cardholder name and billing address exactly as saved for that card in

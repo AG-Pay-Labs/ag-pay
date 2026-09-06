@@ -139,6 +139,40 @@ Open `http://127.0.0.1:3000`. `AGPAY_API_URL` is a server-only setting and defau
 
 The browser uses same-origin auth and proxy routes. Login/registration place the FastAPI JWT in an HttpOnly, same-site cookie. The BFF adds that token to allowlisted human API calls and uses `Cache-Control: no-store`, including for merchant-credential reveal. Agent handshake, heartbeat, proposal, and completion endpoints are intentionally not present in the browser proxy.
 
+## Test MetaMask and x402 on Base Sepolia
+
+Use a dedicated test wallet with only Base Sepolia test assets. Never use a
+wallet containing production funds for local development.
+
+1. Install MetaMask in the browser used for the local web app and add Base
+   Sepolia (`chainId` 84532). Obtain a small amount of test ETH for gas and test
+   USDC at `0x036CbD53842c5426634e7929541eC2318f3dCF7e` from reputable test
+   faucets.
+2. Start PostgreSQL, Redis, FastAPI, and the web app, and apply the newest API
+   migration. The ordinary Browserbase checkout worker is not involved in an
+   x402 payment.
+3. Log in, open **Payment methods → Wallets**, choose MetaMask and Base
+   Sepolia, and sign the enrollment challenge. Confirm that the saved method is
+   labeled **Testnet**, then assign it to the test agent.
+4. Through the paired plugin, call `agpay_request_x402_payment` with a controlled
+   public HTTPS x402 v2 test-resource URL and a reason. The server—not the agent
+   or browser—performs discovery, so the target must pass the outbound safety
+   policy and advertise exact Base Sepolia USDC.
+5. In **Approvals**, approve the item with the matching wallet. Connect the same
+   MetaMask account, inspect the network, asset, recipient, and amount, then
+   authorize the typed-data signature.
+6. Verify that the execution reaches `succeeded`, then let the originating
+   agent call `agpay_get_x402_result`. The result must be bounded and contain no
+   signature. Also test a rejected signature and a post-submit ambiguity with
+   a controlled fixture; the latter must become `outcome_unknown` without a
+   second request.
+
+Do not use Base mainnet merely to prove that the integration works. Mainnet
+requires explicit operational enablement and the release checks in
+[x402 wallet payments](./x402-wallet-payments.md). Permit2-based USDT also
+requires an on-chain allowance transaction and gas, so it is not the default
+local test path.
+
 ## Run the Stripe-hosted checkout proof
 
 In the platform's untracked `.env`, set `CHECKOUT_ENABLED=true`,
@@ -277,7 +311,7 @@ curl -fsS http://127.0.0.1:8000/health/ready
 ### 5. Enroll and assign a synthetic card
 
 1. Open `http://127.0.0.1:3000`, register or log in, and create an agent.
-2. In **Cards**, choose the local direct-card form.
+2. In **Payment methods → Cards**, choose the local direct-card form.
 3. Enter only a Luhn-valid synthetic/test PAN, expiry, safe billing details,
    and a display name. Enrollment must not ask for or accept CVC.
 4. Assign the returned local method to the agent that will create the proposal.
@@ -406,7 +440,7 @@ make web-build
 type-checking. The equivalent commands can be run directly from `apps/web`
 with `pnpm lint`, `pnpm exec tsc --noEmit`, and `pnpm build`.
 
-Run the production build with `AGPAY_API_URL` set for the deployment environment. Browser smoke tests should cover authentication redirects, responsive navigation, an agent pairing/detail flow, masked virtual-card presentation, sandbox payment-method entry, card assignment, all five modes on `/rules`, proposed/approved/history review, credential reveal re-authentication, and purchase/subscription history.
+Run the production build with `AGPAY_API_URL` set for the deployment environment. Browser smoke tests should cover authentication redirects, responsive navigation, an agent pairing/detail flow, the Cards and Wallets payment-method tabs, masked card presentation, MetaMask-missing and testnet states, payment-method assignment, all five modes on `/rules`, proposed/approved/history review, credential reveal re-authentication, and purchase/subscription history.
 
 ## Root infrastructure commands
 
